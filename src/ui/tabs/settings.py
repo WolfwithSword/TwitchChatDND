@@ -37,6 +37,8 @@ from chatdnd.events.tts_events import (
     on_elevenlabs_connect,
     on_elevenlabs_test_speak,
     on_elevenlabs_subscription_update,
+    request_neu_tts_connect,
+    on_neu_tts_connect
 )
 
 from ui.widgets.CTkFloatingNotifications import NotifyType
@@ -342,7 +344,7 @@ class SettingsTab:
         on_elevenlabs_connect.addListener(self._update_elevenlabs_connection)
         on_elevenlabs_subscription_update.addListener(self._update_elevenlabs_usage)
         request_elevenlabs_connect.trigger()
-        
+
         # Pocket TTS event listeners (will trigger after UI elements are created)
         from chatdnd.events.tts_events import (
             on_pocket_tts_connect,
@@ -406,6 +408,61 @@ class SettingsTab:
 
         # Trigger Pocket TTS connection check after UI is ready
         request_pocket_tts_connect.trigger()
+
+        ######### NeuTTS mini 1 TTS ##########
+        row += 1
+        column = 0
+
+        label_tts = ctk.CTkLabel(self.parent, text="NeuTTS Mini 1 (Local)", anchor="w", font=header_font)
+        label_tts.grid(row=row, column=column, padx=10, pady=(40, 10))
+        column += 1
+        self.neu_model_conf_label = ctk.CTkLabel(self.parent, text="ttsx bundle not configured", text_color="red")
+        self.neu_model_conf_label.grid(row=row, column=column, padx=10, pady=(30, 2))
+
+        row += 1
+        column = 0
+        button_el = ctk.CTkButton(self.parent, height=30, text="Select Model", command=self._choose_neu_model)
+        button_el.grid(row=row, column=column, padx=10, pady=(20, 10))
+        column += 1
+        download_link_label = ctk.CTkLabel(self.parent, text="Click here to see how to setup NeuTTS", text_color="blue", cursor="hand2",anchor="w")
+        download_link_label.grid(row=row, column=column, padx=(10, 10), pady=(10, 2))
+        download_link_label.bind(
+            "<Button-1>",
+            lambda e: webbrowser.open("https://github.com/WolfwithSword/TwitchChatDND/wiki/Configuration#neu-tts", new=0, autoraise=True),
+        )
+        column += 1
+        neu_voices_label = ctk.CTkLabel(self.parent, text="NeuTTS Added Voices")
+        neu_voices_label.grid(row=row, column=column, padx=(10, 10), pady=(10, 2))
+
+        column = 1
+        row += 1
+        self.neu_voices = CTkListbox(self.parent, width=450, height=200, command=self._on_voice_option_select_neu)
+        column += 1
+        self.neu_voices.grid(row=row, column=column, columnspan=3, pady=(2, 10))
+        column += 3
+
+        self.add_neu_v_button = ctk.CTkButton(self.parent, height=30, text="Add Voice", command=self.open_neu_edit_popup)
+        self.add_neu_v_button.grid(row=row, column=column, padx=10, pady=(2, 10), sticky="n")
+        self.del_neu_v_button = ctk.CTkButton(
+            self.parent,
+            height=30,
+            text="Remove Voice",
+            fg_color="#b1363d",
+            hover_color="#b1363d",
+            command=self._delete_neu_voice,
+        )
+        self.del_neu_v_button.grid(row=row, column=column, padx=10, pady=(52, 10), sticky="n")
+        self.preview_neu_v_button = ctk.CTkButton(
+            self.parent,
+            height=30,
+            text="Preview Voice",
+            command=self._preview_neu_voice,
+        )
+        self.preview_neu_v_button.grid(row=row, column=column, padx=10, pady=(168, 10), sticky="n")
+
+        # Trigger Pocket TTS connection check after UI is ready
+        on_neu_tts_connect.addListener(self._update_neu_tts_connection)
+        request_neu_tts_connect.trigger()
 
     def _validate_el_warning_numeric(self, *data):
         val = self.el_warning_var.get()
@@ -738,7 +795,7 @@ class SettingsTab:
             self.pocket_voices.insert("END", option=k)
         self.del_pocket_v_button.configure(state="disabled")
         self.preview_pocket_v_button.configure(state="disabled")
-    
+
     def _delete_pocket_voice(self):
         if self.pocket_voices.size() <= 1:
             return
@@ -750,6 +807,108 @@ class SettingsTab:
             result1 = run_coroutine_sync(delete_voice(uid=uid, source=TTS_SOURCE.SOURCE_POCKET))
         if result1:
             self._update_pocket_voice_list()
+
+    def _choose_neu_model(self):
+        """Open file dialog to select a Neu TTS model file (using a ttsrx bundle)."""
+        filename = ctk.filedialog.askopenfilename(
+            title="Select Neu TTS bundle",
+            filetypes=[("Model Files", "*.ttsrx"), ("All Files", "*.*")]
+        )
+        if filename:
+            # Save the model path to config
+            config = get_config("default")
+            config.set(section="NEU_TTS", option="model_path", value=filename)
+            config.write_updates()
+
+            # Update the UI label to show the selected model
+            model_name = os.path.basename(filename)
+            self.neu_model_conf_label.configure(
+                text=f"Neu TTS Model: {model_name}",
+                text_color="green"
+            )
+            # Trigger model reload
+            from chatdnd.events.tts_events import request_neu_tts_connect
+            request_neu_tts_connect.trigger()
+
+    def _update_neu_tts_connection(self, status: bool):
+        if status:
+            self.neu_model_conf_label.configure(text="Neu TTS Connected", text_color="green")
+            self._update_neu_voice_list()
+            self.add_neu_v_button.configure(state="normal")
+            if not self.startup:
+                ui_request_floating_notif.trigger(["Neu TTS connected!", NotifyType.INFO, {"name": "neu_tts_connect"}])
+                ui_remove_floating_notif.trigger(["neu_tts_disconnect", "contains"])
+        else:
+            self.neu_model_conf_label.configure(text="Neu TTS Not Configured", text_color="red")
+            self.add_neu_v_button.configure(state="disabled")
+            if self.neu_voices.size():
+                self.neu_voices.selection_clear()
+                while self.neu_voices.size():
+                    self.neu_voices.deactivate("END")
+                    self.neu_voices.delete("END")
+            self.del_neu_v_button.configure(state="disabled")
+            self.preview_neu_v_button.configure(state="disabled")
+            self.parent.focus()
+            if not self.startup:
+                ui_request_floating_notif.trigger(["Neu TTS disconnected!", NotifyType.WARNING, {"name": "neu_tts_disconnect"}])
+                ui_remove_floating_notif.trigger(["neu_tts_connect", "contains"])
+
+    def _on_voice_option_select_neu(self, option):
+        if option:
+            self.preview_neu_v_button.configure(state="normal")
+            if self.neu_voices.size() > 1:
+                self.del_neu_v_button.configure(state="normal")
+            else:
+                self.del_neu_v_button.configure(state="disabled")
+        else:
+            self.del_neu_v_button.configure(state="disabled")
+            self.preview_neu_v_button.configure(state="disabled")
+
+    def _preview_neu_voice(self, text: str = "Hello there. How are you?", voice_id: str = None):
+        option = self.neu_voices.get()
+        if not option:
+            return
+        client = get_tts(TTS_SOURCE.SOURCE_NEU)
+        if not client:
+            return
+        if uid := client.get_voices()[option]:
+            from chatdnd.events.tts_events import on_neu_tts_test_speak
+            on_neu_tts_test_speak.trigger([text, uid])
+
+    def open_neu_edit_popup(self, event=None):
+        AddNeuVoiceCard(self._update_neu_voice_list)
+
+    def _update_neu_voice_list(self):
+        client = get_tts(TTS_SOURCE.SOURCE_NEU)
+        if self.neu_voices.size():
+            self.neu_voices.selection_clear()
+            while self.neu_voices.size():
+                self.neu_voices.deactivate("END")
+                self.neu_voices.delete("END")
+        if not client:
+            self.del_neu_v_button.configure(state='disabled')
+            self.preview_neu_v_button.configure(state='disabled')
+            return
+
+        for k in client.get_voices().keys():  # pylint: disable=consider-iterating-dictionary
+            self.neu_voices.insert("END", option=k)
+        self.del_neu_v_button.configure(state="disabled")
+        self.preview_neu_v_button.configure(state="disabled")
+
+    def _delete_neu_voice(self):
+        if self.neu_voices.size() <= 1:
+            return
+        option = self.neu_voices.get()
+        client = get_tts(TTS_SOURCE.SOURCE_NEU)
+        if not client:
+            return
+        result1 = None
+        if uid := client.get_voices()[option]:
+            run_coroutine_sync(remove_tts(voice_id=uid))
+            result1 = run_coroutine_sync(delete_voice(uid=uid, source=TTS_SOURCE.SOURCE_NEU))
+        if result1:
+            self._update_neu_voice_list()
+
 
 class AddVoiceCard(ctk.CTkToplevel):
     open_popup = None
@@ -872,5 +1031,98 @@ class AddPocketVoiceCard(ctk.CTkToplevel):
 
     def close_popup(self):
         AddPocketVoiceCard.open_popup = None
+        self.update_list_callback()
+        self.destroy()
+
+
+class AddNeuVoiceCard(ctk.CTkToplevel):
+    open_popup = None
+
+    def __init__(self, update_list_callback: callable):
+        if AddNeuVoiceCard.open_popup is not None:
+            AddNeuVoiceCard.open_popup.focus_set()
+            return
+
+        super().__init__()
+        AddNeuVoiceCard.open_popup = self
+        self.update_list_callback = update_list_callback
+        self.title("Add a NeuTTS Voice")
+        self.geometry("400x400")
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.close_popup)
+
+        self.attributes("-topmost", True)
+        self.create_widgets()
+
+    def create_widgets(self):
+        label1 = ctk.CTkLabel(self, text="NeuTTS Voice Name:")
+        label1.pack(pady=(20, 5))
+
+        self.voice_id_var = ctk.StringVar()
+        self.voice_id_input = ctk.CTkEntry(self, width=160, height=30, textvariable=self.voice_id_var)
+        self.voice_id_input.pack(pady=(10, 10))
+
+        self.file_path_var = ctk.StringVar()
+        self.file_path_label = ctk.CTkLabel(self, text="", text_color="gray", anchor="w")
+        self.file_path_label.pack(pady=(0), fill="x", padx=20)
+
+        self.pick_file_button = ctk.CTkButton(self, text="Pick WAV Voice File to Clone", command=self.pick_wav_file)
+        self.pick_file_button.pack(pady=(10, 10))
+
+        self.label_warn = ctk.CTkLabel(self, text="", text_color="red")
+        self.label_warn.pack(pady=0)
+
+        label1 = ctk.CTkLabel(self, text="Enter the picked WAV file's transcript:")
+        label1.pack(pady=(10, 5))
+        self.voice_transcript = ctk.StringVar()
+        self.enter_transcript_field = ctk.CTkEntry(self, width=320,height=30, placeholder_text="Enter the picked WAV file's transcript",textvariable=self.voice_transcript)
+        self.enter_transcript_field.pack(pady=(10, 10))
+
+        self.save_button = ctk.CTkButton(self, text="Add", command=self.save_changes)
+        self.save_button.pack(pady=10)
+
+    def pick_wav_file(self):
+        filename = ctk.filedialog.askopenfilename(
+            title="Select WAV file for Neu TTS voice",
+            filetypes=[("WAV files", "*.wav")]
+        )
+        if filename:
+            self.file_path_var.set(filename)
+            self.file_path_label.configure(text=filename, text_color="green")
+            self.file_path_label.pack_configure(pady=(10, 10), fill="x", padx=20)
+        else:
+            self.file_path_label.configure(text="", text_color="gray")
+
+    def save_changes(self):
+        voice_name = self.voice_id_var.get().strip()
+        if not voice_name:
+            self.label_warn.configure(text="Please enter a voice name!")
+            self.label_warn.pack_configure(pady=10)
+            return
+
+        filename = self.file_path_var.get().strip()
+        if not filename:
+            self.label_warn.configure(text="Please pick a WAV file!")
+            self.label_warn.pack_configure(pady=10)
+            return
+
+        transcript = self.voice_transcript.get().strip()
+        if not transcript:
+            self.label_warn.configure(text="Please enter a transcript of the picked WAV file!")
+            self.label_warn.pack_configure(pady=10)
+            return
+        client = get_tts(TTS_SOURCE.SOURCE_NEU)
+        if not client:
+            self.label_warn.configure(text="Neu TTS not available!")
+            return
+        # Create voice from WAV file
+        result = client.create_voice_from_wav(filename, voice_name,transcript)
+        if result:
+            self.close_popup()
+        else:
+            self.label_warn.configure(text="Failed to create voice from file!")
+
+    def close_popup(self):
+        AddNeuVoiceCard.open_popup = None
         self.update_list_callback()
         self.destroy()
