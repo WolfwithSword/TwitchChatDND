@@ -7,6 +7,7 @@ from pathlib import Path
 from queue import Queue as SyncQueue
 
 import numpy as np
+import re
 import say48
 
 from tts.tts import TTS, create_wav_header
@@ -27,6 +28,82 @@ from elevenlabs import play
 
 # Neu TTS specific settings.
 NEU_TTS_SAMPLE_RATE = 48000  # Neu TTS with the say48 library can make both 24 and 48k audio so using the better one.
+
+def _normalize_caps(text: str) -> str:
+    """Avoid TTS spelling out long ALL-CAPS text while keeping short acronyms."""
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) >= 8 and sum(c.isupper() for c in letters) / len(letters) > 0.75:
+        return "".join(c.lower() if c.isalpha() else c for c in text)
+    # Lowercase long ALL-CAPS words (4+ letters); keep short acronyms like OK/GG/USA.
+    def repl(m):
+        w = m.group(0)
+        return w.lower() if len(w) >= 4 else w
+    return re.sub(r"\b[A-Z]{4,}\b", repl, text)
+
+
+def _split_by_language(text: str, default: str = "en") -> list[tuple[str, str]]:
+    """Split text into (lang, segment) runs for simple mixed-language TTS.
+    """
+    segments: list[tuple[str, str]] = []
+    buf: list[str] = []
+    buf_lang: str | None = None
+
+    def flush():
+        nonlocal buf, buf_lang
+        if buf:
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append((buf_lang or default, seg))
+        buf = []
+        buf_lang = None
+
+    for ch in text:
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF or 0x31F0 <= o <= 0x31FF or 0xFF66 <= o <= 0xFF9F:
+            lang = "ja"
+        elif 0xAC00 <= o <= 0xD7AF or 0x1100 <= o <= 0x11FF or 0x3130 <= o <= 0x318F:
+            lang = "ko"
+        elif 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            lang = "zh"
+        elif ch.isalpha() and ch.isascii():
+            lang = "en"
+        elif ch.isalpha():
+            lang = default
+        else:
+            lang = None
+
+        if lang is None:
+            buf.append(ch)
+            continue
+
+        if buf_lang is None:
+            buf_lang = lang
+            buf.append(ch)
+            continue
+
+        if lang == buf_lang:
+            buf.append(ch)
+        elif lang == "zh" and buf_lang == "ja":
+            buf.append(ch)
+        elif lang == "ja" and buf_lang == "zh":
+            buf_lang = "ja"
+            buf.append(ch)
+        else:
+            flush()
+            buf_lang = lang
+            buf.append(ch)
+
+    flush()
+    if not segments:
+        return [(default, text)]
+    merged: list[tuple[str, str]] = []
+    for lang, seg in segments:
+        if merged and merged[-1][0] == lang:
+            merged[-1] = (lang, merged[-1][1] + " " + seg)
+        else:
+            merged.append((lang, seg))
+    return merged
+
 
 
 class NeuTTS(TTS):
@@ -123,13 +200,45 @@ class NeuTTS(TTS):
             logger.error(f"❌ Failed to load Neu TTS bundle: {e}")
             on_neu_tts_connect.trigger([False])
 
+    def _set_language(self, lang: str, default_lang: str = "en") -> str:
+        """Set say48/engine language, falling back to default on failure."""
+        try:
+            self.client.language = lang
+            if hasattr(self.client, "_engine") and hasattr(self.client._engine, "_check_language"):
+                self.client._engine.language = self.client._engine._check_language(lang)
+            return lang
+        except Exception as lang_err:
+            logger.warning(f"Neu TTS: language '{lang}' unavailable ({lang_err}), falling back to '{default_lang}'")
+            self.client.language = default_lang
+            try:
+                if hasattr(self.client, "_engine") and hasattr(self.client._engine, "_check_language"):
+                    self.client._engine.language = self.client._engine._check_language(default_lang)
+            except Exception:
+                pass
+            return default_lang
+
+    def _generate_text(self, text: str, voice_id: str = None):
+        """Generate full audio with basic language routing for mixed text."""
+        normalized = _normalize_caps(text)
+        default_lang = getattr(self.client, "language", "en") or "en"
+        segments = _split_by_language(normalized, default=default_lang)
+        parts = []
+        for lang, segment in segments:
+            if not segment.strip():
+                continue
+            used = self._set_language(lang, default_lang)
+            try:
+                parts.append(np.asarray(self.client.generate(segment, voice_id), dtype=np.float32).reshape(-1))
+            except Exception as seg_err:
+                logger.warning(f"Neu TTS: skipping segment ({used!r}): {seg_err}")
+        if not parts:
+            return np.zeros(int(self.sample_rate * 0.05), dtype=np.float32)
+        return np.concatenate(parts)
+
     def _float_samples_to_bytes(self, samples):
         """Convert float audio samples to 16-bit PCM bytes."""
-        # Scale float samples to 16-bit integers
-        scaled = [max(-32768, min(32767, int(s * 32767))) for s in samples]
-
-        # Pack as little-endian 16-bit integers
-        return struct.pack('<' + 'h' * len(scaled), *scaled)
+        s = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+        return (s * 32767.0).astype('<i2').tobytes()
 
     async def get_stream(self, text="Hello World!", voice_id: str = None, use_chunked: bool = True):
         """Generate audio stream from text using Say48.
@@ -156,7 +265,7 @@ class NeuTTS(TTS):
         try:
             # Generate full audio using Neu TTS
             audio_bytes = await asyncio.to_thread(
-                self.client.generate, text, voice_id
+                self._generate_text, text, voice_id
             )
             audio_bytes = self._float_samples_to_bytes(audio_bytes)
 
@@ -215,13 +324,40 @@ class NeuTTS(TTS):
 
         def generate_frames():
             try:
-                for chunk_result in self.client.stream(text, voice_id):
-                    queue.put(("frame", chunk_result))
-                queue.put(("done", None))
+                normalized = _normalize_caps(text)
+                default_lang = getattr(self.client, "language", "en") or "en"
+                segments = _split_by_language(normalized, default=default_lang)
+                produced = False
+                for lang, segment in segments:
+                    if not segment.strip():
+                        continue
+                    used = self._set_language(lang, default_lang)
+                    try:
+                        for chunk_result in self.client.stream(segment, voice_id):
+                            queue.put(("frame", chunk_result))
+                            produced = True
+                    except Exception as seg_err:
+                        logger.warning(f"Neu TTS: skipping segment ({used!r}): {seg_err}")
+                        continue
+                if not produced:
+                    queue.put(("empty", None))
+                else:
+                    queue.put(("done", None))
             except Exception as e:
                 queue.put(("error", e))
 
         threading.Thread(target=generate_frames, daemon=True).start()
+
+        def make_wav(samples):
+            chunk_bytes = self._float_samples_to_bytes(samples)
+            header = create_wav_header(
+                self.sample_rate,
+                self.bits_per_sample,
+                self.num_channels,
+                len(chunk_bytes),
+            )
+            duration = len(samples) / self.sample_rate
+            return header + chunk_bytes, duration
 
         try:
             chunk_count = 0
@@ -231,21 +367,18 @@ class NeuTTS(TTS):
                     raise data
                 if event_type == "done":
                     break
+                if event_type == "empty":
+                    # adding this because if the tts model fails or something it doesnt break the browser output
+                    logger.warning("Neu TTS: no speakable audio produced; sending silent placeholder")
+                    yield make_wav(np.zeros(int(self.sample_rate * 0.05), dtype=np.float32))
+                    break
 
                 frame_samples = np.asarray(data, dtype=np.float32).reshape(-1)
                 if frame_samples.size == 0:
                     continue
 
-                chunk_bytes = self._float_samples_to_bytes(frame_samples)
-                header = create_wav_header(
-                    self.sample_rate,
-                    self.bits_per_sample,
-                    self.num_channels,
-                    len(chunk_bytes),
-                )
-                duration = len(frame_samples) / self.sample_rate
                 chunk_count += 1
-                yield (header + chunk_bytes, duration)
+                yield make_wav(frame_samples)
 
             logger.info(f"Chunked TTS: Finished streaming {chunk_count} chunks for '{text[:50]}...'")
 
@@ -253,14 +386,17 @@ class NeuTTS(TTS):
             logger.error(f"Neu TTS chunked streaming failed: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            yield None, None
+            # here as well just sending an empty sound so browser source doesnt end up crashing
+            yield make_wav(np.zeros(int(self.sample_rate * 0.05), dtype=np.float32))
 
-    def create_voice_from_wav(self, wav_path: str, voice_name: str = None,transcript:str = None) -> dict | None:
+    def create_voice_from_wav(self, wav_path: str, voice_name: str = None, transcript: str = None, language: str = None) -> dict | None:
         """Create a mtvx voice from a WAV file and add it to the database.
 
         Args:
             wav_path: Path to the WAV file
             voice_name: Optional name for the voice. If not provided, uses the filename.
+            transcript: Exact words spoken in the recording.
+            language: Language code of the recording (e.g. "en", "ja").
 
         Returns:
             Voice object with name and uid, or None if creation failed
@@ -283,7 +419,7 @@ class NeuTTS(TTS):
             os.makedirs(voices_dir, exist_ok=True)
             logger.info(f"Created voices directory: {voices_dir}")
 
-        # Generate safetensors path in voices directory
+        # Generate mtvx path in voices directory
         wav_path = os.path.abspath(wav_path)
         filename = Path(wav_path).stem
         mtvx_path = os.path.join(voices_dir, f"{filename}.mtvx")
@@ -292,11 +428,20 @@ class NeuTTS(TTS):
         if voice_name is None:
             voice_name = filename
 
+        lang = (language or getattr(self.client, "language", None) or "en").strip().lower()
+        if lang == "jp":
+            lang = "ja"
+
         try:
-            logger.info(f"Converting {wav_path} to {mtvx_path}")
+            logger.info(f"Converting {wav_path} to {mtvx_path} (lang={lang})")
 
             # Convert WAV to mtvx using say48
-            self.client.create_voice_from_wav(wav_path=wav_path, out_path=mtvx_path,transcript=transcript)
+            self.client.create_voice_from_wav(
+                wav_path=wav_path,
+                out_path=mtvx_path,
+                transcript=transcript,
+                language=lang,
+            )
 
             # Add to database
             voice_obj = run_coroutine_sync(_upsert_voice(
@@ -375,18 +520,21 @@ class NeuTTS(TTS):
             return
 
         async def run():
-            audio_samples = await asyncio.to_thread(
-                self.client.generate, text, voice_id
-            )
-            audio_bytes = self._float_samples_to_bytes(audio_samples)
+            try:
+                audio_samples = await asyncio.to_thread(
+                    self._generate_text, text, voice_id
+                )
+                audio_bytes = self._float_samples_to_bytes(audio_samples)
 
-            header = create_wav_header(
-                self.sample_rate,
-                self.bits_per_sample,
-                self.num_channels,
-                len(audio_bytes)
-            )
+                header = create_wav_header(
+                    self.sample_rate,
+                    self.bits_per_sample,
+                    self.num_channels,
+                    len(audio_bytes)
+                )
 
-            play(iter([header + audio_bytes]))
+                play(iter([header + audio_bytes]))
+            except Exception as e:
+                logger.error(f"Neu TTS test_speak failed: {e}")
 
         asyncio.create_task(run())

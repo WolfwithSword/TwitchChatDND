@@ -1073,13 +1073,21 @@ class AddNeuVoiceCard(ctk.CTkToplevel):
         self.label_warn.pack(pady=0)
 
         label1 = ctk.CTkLabel(self, text="Enter the picked WAV file's transcript:")
-        label1.pack(pady=(10, 5))
+        label1.pack(pady=(6, 4))
         self.voice_transcript = ctk.StringVar()
         self.enter_transcript_field = ctk.CTkEntry(self, width=320,height=30, placeholder_text="Enter the picked WAV file's transcript",textvariable=self.voice_transcript)
-        self.enter_transcript_field.pack(pady=(10, 10))
+        self.enter_transcript_field.pack(pady=(6, 8))
+
+        lang_row = ctk.CTkFrame(self, fg_color="transparent")
+        lang_row.pack(pady=(0, 8))
+        lang_label = ctk.CTkLabel(lang_row, text="Language:")
+        lang_label.pack(side="left", padx=(0, 8))
+        self.voice_language = ctk.StringVar(value="en")
+        self.language_entry = ctk.CTkOptionMenu(lang_row, width=120, values=["en", "ja", "ko", "zh", "de", "es", "fr", "it", "pt"], variable=self.voice_language)
+        self.language_entry.pack(side="left")
 
         self.save_button = ctk.CTkButton(self, text="Add", command=self.save_changes)
-        self.save_button.pack(pady=10)
+        self.save_button.pack(pady=8)
 
     def pick_wav_file(self):
         filename = ctk.filedialog.askopenfilename(
@@ -1115,8 +1123,9 @@ class AddNeuVoiceCard(ctk.CTkToplevel):
         if not client:
             self.label_warn.configure(text="Neu TTS not available!")
             return
+        language = self.voice_language.get().strip() or "en"
         # Create voice from WAV file
-        result = client.create_voice_from_wav(filename, voice_name,transcript)
+        result = client.create_voice_from_wav(filename, voice_name, transcript, language)
         if result:
             self.close_popup()
         else:

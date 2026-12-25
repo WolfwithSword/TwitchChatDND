@@ -134,7 +134,11 @@
         // Audio Processing Only
         let audioContext;
         let isPlaying = false;
-        const audioQueue = [];
+        const pcmQueue = [];      // raw chunks in arrival order
+        const audioQueue = [];    // decoded buffers in playback order
+        let nextStartTime = 0;
+        let activeSources = 0;
+        let decoding = false;
         let ws;
         let reconnectInterval = 5000;
         let reconnectTimeout = null;
@@ -225,39 +229,60 @@
 
 
         function handleAudioData(arrayBuffer) {
-            if (!(arrayBuffer instanceof ArrayBuffer)) {
+            if (!(arrayBuffer instanceof ArrayBuffer) || !audioContext) {
                 return;
             }
-            audioContext.decodeAudioData(arrayBuffer)
+            // decodeAudioData may detach the buffer; copy and decode sequentially
+            // so chunks play in arrival order (parallel decode can complete out of order).
+            pcmQueue.push(arrayBuffer.slice(0));
+            decodeNext();
+        }
+
+        function decodeNext() {
+            if (decoding || pcmQueue.length === 0 || !audioContext) return;
+            decoding = true;
+            const buf = pcmQueue.shift();
+            audioContext.decodeAudioData(buf)
                 .then((audioBuffer) => {
-                    audioQueue.push(audioBuffer); 
-                    if (!isPlaying) {
-                        playFromQueue(); 
-                    }
+                    audioQueue.push(audioBuffer);
+                    scheduleAudio();
                 })
                 .catch((error) => {
                     console.error("Error decoding audio data:", error);
+                })
+                .finally(() => {
+                    decoding = false;
+                    decodeNext();
                 });
         }
 
-        function playFromQueue() {
-            if (audioQueue.length > 0 && !isPlaying) {
+        function scheduleAudio() {
+            if (!audioContext) return;
+
+            if (activeSources === 0) {
+                nextStartTime = Math.max(nextStartTime, audioContext.currentTime + 0.03);
+            }
+
+            while (audioQueue.length > 0) {
                 const audioBuffer = audioQueue.shift();
                 const source = audioContext.createBufferSource();
                 source.buffer = audioBuffer;
                 source.connect(compressor);
+
+                const startTime = Math.max(nextStartTime, audioContext.currentTime);
+                source.start(startTime);
+                nextStartTime = startTime + audioBuffer.duration;
+
+                activeSources++;
+                isPlaying = true;
                 source.onended = () => {
-                    isPlaying = false;
-                    if (audioQueue.length > 0) {
-                        playFromQueue(); // next chunk
-                    }
-                    else {
-                        source.buffer = null;
+                    activeSources--;
+                    source.buffer = null;
+                    if (activeSources === 0) {
+                        isPlaying = false;
+                        nextStartTime = 0;
                     }
                 };
-
-                source.start(audioContext.currentTime);
-                isPlaying = true;
             }
         }
 
@@ -276,9 +301,9 @@
         setTimeout(() => {
         if (ws.readyState === WebSocket.CONNECTING) {
             console.log('Attempting to reconnect user WebSocket...');
-            ws.close(); 
+            ws.close();
             }
-        }, 500); 
+        }, 500);
 
         // User/Member stuff only
         const userContainer = document.getElementById('user-cards');
@@ -287,7 +312,7 @@
 
         let reconnectInterval_m = 5000;
         let reconnectTimeout_m = null;
-        
+
         function connectMembersWebSocket() {
             socket = new WebSocket(`ws://${window.location.host}/ws/members`);
 
@@ -318,13 +343,13 @@
                 console.log('Members WebSocket Error: ' + error);
                 console.log({error})
                 ws = null;
-                attemptMembersReconnect(); 
+                attemptMembersReconnect();
             };
 
             socket.onclose = () => {
                 console.log('Members WebSocket closed. Attempting to reconnect...');
                 ws = null;
-                attemptMembersReconnect(); 
+                attemptMembersReconnect();
             };
         }
 
@@ -394,9 +419,9 @@
         }, 500);
 
 
-        function addSpeechBubble(name, message) {   
+        function addSpeechBubble(name, message) {
             const userCards = document.querySelectorAll('.user-card');
-    
+
             if (userCards.length === 0) {
                 console.log("No user cards found.");
                 return;
@@ -408,19 +433,19 @@
 
             const speechBubbleWrapper = document.createElement('div');
             speechBubbleWrapper.classList.add('speech-bubble-wrapper', 'hidden');
-            
+
             const speechBubble = document.createElement('div');
             speechBubble.classList.add('speech-bubble');
             const messageSpan = document.createElement('span');
-            messageSpan.innerText = ''; 
+            messageSpan.innerText = '';
             speechBubble.appendChild(messageSpan);
-            
+
             speechBubbleWrapper.appendChild(nameplate);
             speechBubbleWrapper.appendChild(speechBubble);
             document.body.appendChild(speechBubbleWrapper);
 
             const userCardsRect = userCards[0].getBoundingClientRect();
-            let topOffset = userCardsRect.top - 40; 
+            let topOffset = userCardsRect.top - 40;
 
             speechBubbleWrapper.style.top = `${topOffset}px`;
 
@@ -452,7 +477,7 @@
                         if (lines > 1) {
                             if (!hasWrapped && index > 25){
                                 speechBubble.style.whiteSpace = 'normal';
-                                hasWrapped = true; 
+                                hasWrapped = true;
                             }
                             topOffset = userCardsRect.top - 40 - (lines - 1) * lineHeight;
                             speechBubbleWrapper.style.top = `${topOffset}px`;
@@ -463,12 +488,12 @@
                     // if (index === 0) {
                     //     speechBubbleWrapper.classList.add('active');
                     // }
-                }, index * 42); 
+                }, index * 42);
             });
         }
 
         function clearSpeechBubbles(immediately) {
-            
+
             const speechBubbleWrapper = document.querySelector(".speech-bubble-wrapper");
             if (!speechBubbleWrapper) {
                 return;
@@ -484,7 +509,7 @@
                                 image.classList.remove(cls);
                             }
                     });
-                    
+
                 });
             }
             else {
