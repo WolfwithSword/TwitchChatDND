@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import os
 import glob
 import struct
@@ -103,6 +103,64 @@ def _split_by_language(text: str, default: str = "en") -> list[tuple[str, str]]:
         else:
             merged.append((lang, seg))
     return merged
+
+
+def _chunk_segment(text: str, max_chars: int = 160) -> list[str]:
+    """Split a language-homogeneous segment into TTS-friendly chunks.
+
+    Prefers sentence/clause boundaries (including CJK punctuation) and falls
+    back to whitespace / hard length limits so long run-on text doesn't reach
+    the engine as one giant utterance.
+    """
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+
+    # Strong sentence boundaries first
+    strong = re.split(r'(?<=[。！？!?…])\s*', text)
+    parts = [p for p in strong if p and p.strip()] if len(strong) > 1 else []
+    if not parts:
+        # Clause punctuation / whitespace boundaries.
+        weak = re.split(r'(?<=[，、；;：:,])\s+|(?<=[，、；;：:,])(?=\S)|\s+', text)
+        parts = [p for p in weak if p and p.strip()] if len(weak) > 1 else [text]
+
+    chunks: list[str] = []
+    buf = ""
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) > max_chars:
+            if buf:
+                chunks.append(buf.strip())
+                buf = ""
+            # Hard-split oversized piece, preferring whitespace.
+            remaining = part
+            while len(remaining) > max_chars:
+                cut = remaining.rfind(" ", 0, max_chars + 1)
+                if cut < max_chars // 2:
+                    cut = max_chars
+                piece = remaining[:cut].strip()
+                if piece:
+                    chunks.append(piece)
+                remaining = remaining[cut:].strip()
+            if remaining:
+                buf = remaining
+            continue
+
+        candidate = f"{buf} {part}".strip() if buf else part
+        if len(candidate) <= max_chars:
+            buf = candidate
+        else:
+            if buf:
+                chunks.append(buf.strip())
+            buf = part
+
+    if buf:
+        chunks.append(buf.strip())
+    return chunks or [text]
 
 
 
@@ -227,10 +285,11 @@ class NeuTTS(TTS):
             if not segment.strip():
                 continue
             used = self._set_language(lang, default_lang)
-            try:
-                parts.append(np.asarray(self.client.generate(segment, voice_id), dtype=np.float32).reshape(-1))
-            except Exception as seg_err:
-                logger.warning(f"Neu TTS: skipping segment ({used!r}): {seg_err}")
+            for chunk in _chunk_segment(segment):
+                try:
+                    parts.append(np.asarray(self.client.generate(chunk, voice_id), dtype=np.float32).reshape(-1))
+                except Exception as seg_err:
+                    logger.warning(f"Neu TTS: skipping segment ({used!r}): {seg_err}")
         if not parts:
             return np.zeros(int(self.sample_rate * 0.05), dtype=np.float32)
         return np.concatenate(parts)
@@ -332,13 +391,14 @@ class NeuTTS(TTS):
                     if not segment.strip():
                         continue
                     used = self._set_language(lang, default_lang)
-                    try:
-                        for chunk_result in self.client.stream(segment, voice_id):
-                            queue.put(("frame", chunk_result))
-                            produced = True
-                    except Exception as seg_err:
-                        logger.warning(f"Neu TTS: skipping segment ({used!r}): {seg_err}")
-                        continue
+                    for chunk in _chunk_segment(segment):
+                        try:
+                            for chunk_result in self.client.stream(chunk, voice_id):
+                                queue.put(("frame", chunk_result))
+                                produced = True
+                        except Exception as seg_err:
+                            logger.warning(f"Neu TTS: skipping segment ({used!r}): {seg_err}")
+                            continue
                 if not produced:
                     queue.put(("empty", None))
                 else:
