@@ -48,13 +48,25 @@ def collect_member_websockets(func):
 
 
 async def broadcast_tts(chunk):
-    for websock in clients:
-        await asyncio.wait_for(websock.send(chunk), timeout=10)
+    dead = []
+    for websock in list(clients):
+        try:
+            await asyncio.wait_for(websock.send(chunk), timeout=10)
+        except Exception:
+            dead.append(websock)
+    for websock in dead:
+        clients.discard(websock)
 
 
 async def broadcast_member_update(message):
-    for websock in overlay_clients:
-        await asyncio.wait_for(websock.send_json(message), timeout=5)
+    dead = []
+    for websock in list(overlay_clients):
+        try:
+            await asyncio.wait_for(websock.send_json(message), timeout=5)
+        except Exception:
+            dead.append(websock)
+    for websock in dead:
+        overlay_clients.discard(websock)
 
 
 class ServerApp:
@@ -87,8 +99,8 @@ class ServerApp:
                         }
                         logger.info(f"saying '{message}' from {member}")
                         duration = 0
-                        last_chunk_duration = 0
                         send_bounce = False
+                        started_at = None
 
                         tts_type = TTS_SOURCE.SOURCE_LOCAL
                         voice_id = ""
@@ -100,18 +112,24 @@ class ServerApp:
                         tts = get_tts(tts_type)
                         if not tts:
                             continue
+                        import time
                         async for chunk, _duration in tts.get_stream(message, voice_id):
                             # TODO: Allow for break / interruption from emergency stuff - also hide stuff.
                             # Or yknow, just instruct to hide the browser source.
                             # Yeah, to mute, best to just hide the browser source.
                             if not send_bounce:
                                 send_bounce = True
+                                started_at = time.monotonic()
                                 await self.animate_member(member.name, "bounce")
                                 await members_queue.put(speech_message)
                             await broadcast_tts(chunk)
                             duration += _duration
-                            last_chunk_duration = _duration
-                        await asyncio.sleep(last_chunk_duration)
+                        # Wait for the full audio duration to elapse before moving to next message,
+                        # otherwise the next speaker's text appears while previous audio is still playing.
+                        if started_at is not None:
+                            remaining = duration - (time.monotonic() - started_at)
+                            if remaining > 0:
+                                await asyncio.sleep(remaining)
                         speech_message = {"type": "endspeech"}
                         await self.animate_member(member.name, "idle")
                         await asyncio.sleep(0.2)
